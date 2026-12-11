@@ -52,14 +52,15 @@ FlowRule 运行在**网络层**(WinDivert network layer),能捕获本机所有�
 ```
 FlowRule/
 ├── crates/
-│   ├── rl-app/          # Tauri 应用:窗口、托盘、命令接口、前端
-│   │   └── frontend/    # 内嵌 HTML/CSS/JS 界面(无 npm 依赖)
+│   ├── rl-app/          # Tauri 应用:窗口、命令接口、前端、图标
+│   │   ├── frontend/    # 内嵌 HTML/CSS/JS 界面(无 npm 依赖)
+│   │   └── icons/       # 应用图标(ico/png,随仓库入库)
 │   └── rl-engine/       # 限速引擎核心
 │       └── src/backend/ # engine / flows / sockets / rules / synthetic
-├── assets/              # 图标资源;WinDivert/WebView2 二进制不入库(CI 自动下载)
+├── assets/              # WinDivert/WebView2 运行时二进制(不入库,CI 自动下载)
 ├── tools/
 │   ├── ci/              # CNB 流水线脚本(构建/打包/上传 Release)
-│   └── scripts/         # 本地诊断与验证脚本
+│   └── scripts/         # 本地验证脚本(窗口截图、窗口置前)
 ├── .cargo/config.toml   # cargo 说明(无本机路径依赖)
 └── Cargo.toml           # workspace 根
 ```
@@ -85,7 +86,7 @@ cargo build --release -p rl-app
 
 ### 运行
 
-把 `target/release/FlowRule.exe` 与 `assets/` 下的 `WinDivert.dll`、`WinDivert64.sys`、`WebView2Loader.dll` 放在同一目录,以**管理员身份**运行。首次启动时 WinDivert 驱动会自动加载(需管理员权限)。
+把 `target/release/FlowRule.exe` 与 `assets/` 下的 `WinDivert.dll`、`WinDivert64.sys`、`WebView2Loader.dll` 放在同一目录运行。WinDivert 驱动需要管理员权限:未提权启动时界面顶部会显示「需要管理员权限」横幅,点按钮以管理员身份重新启动即可。首次提权启动时驱动会自动加载。
 
 > 驱动服务残留排查:若启动报「参数错误」,以管理员运行 `sc query windivert` 确认服务状态,必要时 `sc delete windivert` 后重启电脑再试。
 

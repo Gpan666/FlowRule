@@ -1,4 +1,4 @@
-"""启动 dist/rl-app.exe，把窗口提到前台并截图，最后结束进程（验证专用，无残留）。
+"""启动 dist/FlowRule.exe，把窗口提到前台并截图，最后结束进程（验证专用，无残留）。
 
 注意两个坑：
 1. WebView2 用 DirectComposition 硬件渲染，屏幕 BitBlt / ImageGrab 常抓到桌面壁纸，
@@ -14,9 +14,10 @@ from pathlib import Path
 
 from PIL import Image, ImageGrab
 
-ROOT = Path(__file__).resolve().parent.parent
+# 脚本在 tools/scripts/ 下，仓库根要上溯两级
+ROOT = Path(__file__).resolve().parents[2]
 DIST = ROOT / "dist"
-EXE = DIST / "rl-app.exe"
+EXE = DIST / "FlowRule.exe"
 
 user32 = ctypes.windll.user32
 gdi32 = ctypes.windll.gdi32
@@ -147,6 +148,8 @@ def click_theme_button(hwnd):
     """标题栏右侧的主题切换按钮：用客户区坐标 + ClientToScreen 精确定位。"""
     cr = wintypes.RECT()
     user32.GetClientRect(hwnd, ctypes.byref(cr))
+    # 标题栏右侧依次为 主题(34px) | 分隔线 | 最小化 最大化 关闭(各 34px)，
+    # 右侧内边距 14px、间距 4px → 主题按钮中心落在客户区右边缘 -164 处。
     pt = wintypes.POINT(cr.right - 164, 27)
     user32.ClientToScreen(hwnd, ctypes.byref(pt))
     user32.SetCursorPos(pt.x, pt.y)
@@ -198,7 +201,7 @@ def main():
         if p.poll() is not None:
             print(f"进程提前退出，returncode={p.returncode}")
             return 1
-        hits = find_windows("流律")
+        hits = find_windows("FlowRule")
         if hits:
             hwnd = hits[0]
             break
