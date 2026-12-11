@@ -10,3 +10,8 @@
 
 *.ps1 -text
 *.txt -text
+
+# NSIS 脚本同样必须保持 UTF-8 with BOM：NSIS 3 按 BOM 判定编码，
+# 无 BOM 时按系统 ANSI（中文系统 = GBK）解析，脚本里的中文路径与界面文案会乱码。
+*.nsi -text
+

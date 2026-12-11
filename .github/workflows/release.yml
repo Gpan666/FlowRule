@@ -1,0 +1,180 @@
+name: Build & Release
+
+# 触发条件：
+#   - 推 tag v*      → 构建 + 生成 NSIS 安装包 + 发布 GitHub Release
+#   - 推 main / PR   → 构建 + 上传 Actions artifact（不发布 Release）
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  # WinDivert / WebView2 运行时来源：取自已有 Release 附件（版本固定，与 CNB 流水线同源）。
+  # 如需换版本，改这两个 URL 即可；WinDivert.lib 只在编译期需要，运行期三件套随安装包发布。
+  RUNTIME_ZIP_URL: https://github.com/Gpan666/FlowRule/releases/download/v1.0.0/FlowRule-v1.0.0-win-x64.zip
+  WINDIVERT_LIB_URL: https://github.com/Gpan666/FlowRule/releases/download/v1.0.0/WinDivert.lib
+
+jobs:
+  build:
+    name: Build Windows installer
+    runs-on: windows-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust (stable, MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: flowrule-${{ hashFiles('Cargo.lock') }}
+
+      - name: Fetch WinDivert / WebView2 runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path assets | Out-Null
+
+          # 运行期三件套（WinDivert.dll / WinDivert64.sys / WebView2Loader.dll）
+          $zip = Join-Path $env:RUNNER_TEMP 'flowrule-runtime.zip'
+          Invoke-WebRequest -Uri $env:RUNTIME_ZIP_URL -OutFile $zip -UseBasicParsing
+          $rtDir = Join-Path $env:RUNNER_TEMP 'flowrule-runtime'
+          Expand-Archive -Path $zip -DestinationPath $rtDir -Force
+          foreach ($f in @('WinDivert.dll', 'WinDivert64.sys', 'WebView2Loader.dll')) {
+            $src = Join-Path $rtDir $f
+            if (-not (Test-Path $src)) { throw "运行时文件缺失：$f" }
+            Copy-Item -LiteralPath $src -Destination (Join-Path 'assets' $f) -Force
+          }
+
+          # 编译期链接用的 import library
+          Invoke-WebRequest -Uri $env:WINDIVERT_LIB_URL -OutFile 'assets/WinDivert.lib' -UseBasicParsing
+          Get-ChildItem assets | ForEach-Object { Write-Host ("  " + $_.Name + "  " + $_.Length + " bytes") }
+
+      - name: Read version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          Write-Host "version = $v"
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Run unit tests
+        run: cargo test --workspace --release
+
+      - name: Build release
+        run: cargo build --release -p rl-app
+
+      - name: Verify binary
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = 'target/release/FlowRule.exe'
+          if (-not (Test-Path $exe)) { throw "未找到构建产物 $exe" }
+          $len = (Get-Item $exe).Length
+          Write-Host "FlowRule.exe = $len bytes"
+          if ($len -lt 1000000) { throw "产物大小异常（$len 字节）" }
+
+      - name: Stage package files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = 'dist/stage'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item -LiteralPath 'target/release/FlowRule.exe' -Destination (Join-Path $stage 'FlowRule.exe') -Force
+          foreach ($f in @('WinDivert.dll', 'WinDivert64.sys', 'WebView2Loader.dll')) {
+            Copy-Item -LiteralPath (Join-Path 'assets' $f) -Destination (Join-Path $stage $f) -Force
+          }
+          Get-ChildItem $stage | ForEach-Object { Write-Host ("  " + $_.Name + "  " + $_.Length) }
+
+      - name: Pack portable zip
+        id: zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $v = '${{ steps.ver.outputs.version }}'
+          $name = "FlowRule-v$v-win-x64.zip"
+          Compress-Archive -Path 'dist/stage/*' -DestinationPath (Join-Path 'dist' $name) -Force
+          Write-Host "zip = $name"
+          "name=$name" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Install NSIS
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # runner 镜像通常不带 NSIS，用 choco 装（GitHub runner 以管理员身份运行，choco 可用）
+          $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          if (-not (Test-Path $makensis)) {
+            choco install nsis -y --no-progress
+          }
+          if (-not (Test-Path $makensis)) {
+            $cmd = Get-Command makensis -ErrorAction SilentlyContinue
+            if ($cmd) { $makensis = $cmd.Source }
+          }
+          if (-not (Test-Path $makensis)) { throw "未找到 makensis.exe" }
+          & $makensis -VERSION
+
+      - name: Build NSIS installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $v = '${{ steps.ver.outputs.version }}'
+          $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          $root = (Resolve-Path '.').Path
+          # NSIS 的 File/Icon 路径按编译器工作目录解析，这里一律传绝对路径
+          & $makensis `
+            "-DVERSION=$v" `
+            "-DSTAGE_DIR=$root\dist\stage" `
+            "-DICON_FILE=$root\crates\rl-app\icons\icon.ico" `
+            "-DOUT_FILE=$root\dist\FlowRule-v$v-win-x64-setup.exe" `
+            'tools/ci/installer.nsi'
+          if ($LASTEXITCODE -ne 0) { throw "makensis 失败（exit $LASTEXITCODE）" }
+          $setup = "dist/FlowRule-v$v-win-x64-setup.exe"
+          if (-not (Test-Path $setup)) { throw "未生成安装包 $setup" }
+          Write-Host ("安装包 " + $setup + " = " + (Get-Item $setup).Length + " bytes")
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: FlowRule-v${{ steps.ver.outputs.version }}-win-x64
+          path: |
+            dist/FlowRule-v*-win-x64.zip
+            dist/FlowRule-v*-win-x64-setup.exe
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # gh 是原生命令：Release 不存在时退出码非 0，这里不让它抛异常，改用退出码判断
+          $PSNativeCommandUseErrorActionPreference = $false
+          $v = '${{ steps.ver.outputs.version }}'
+          $zip = "FlowRule-v$v-win-x64.zip"
+          $setup = "FlowRule-v$v-win-x64-setup.exe"
+          $body = Get-Content -Raw -Encoding UTF8 'tools/ci/release-body.txt'
+
+          # 已存在的 Release 直接复用，资产用 --clobber 覆盖
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $env:TAG --title "FlowRule $env:TAG" --notes $body
+            if ($LASTEXITCODE -ne 0) { throw "创建 Release 失败" }
+          } else {
+            gh release edit $env:TAG --notes $body
+            if ($LASTEXITCODE -ne 0) { throw "更新 Release 失败" }
+          }
+          gh release upload $env:TAG (Join-Path 'dist' $zip) (Join-Path 'dist' $setup) --clobber
+          if ($LASTEXITCODE -ne 0) { throw "上传 Release 资产失败" }
+          Write-Host "published release $env:TAG"

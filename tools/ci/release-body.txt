@@ -6,4 +6,9 @@ FlowRule 1.0 —— 按进程限速的 Windows 网络带宽管理工具(WinDiver
 - IPv6 TCP/UDP 归属完整支持;令牌桶 200ms 突发,限速约 0.2~0.5s 内压到位
 - 规则、总开关与兜底限制持久化于 %APPDATA%\rl-app\rules.json
 
-运行要求:管理员权限;FlowRule.exe 同目录需 WinDivert.dll / WinDivert64.sys / WebView2Loader.dll
+安装包:
+- FlowRule-vX.Y.Z-win-x64-setup.exe —— NSIS 安装包(装到 C:\Program Files\FlowRule,带开始菜单与桌面快捷方式)
+- FlowRule-vX.Y.Z-win-x64.zip —— 免安装绿色包,解压后直接运行 FlowRule.exe
+
+运行要求:管理员权限(未提权启动时界面顶部会显示「需要管理员权限」横幅,点按钮即可提权重启);
+FlowRule.exe 同目录需 WinDivert.dll / WinDivert64.sys / WebView2Loader.dll

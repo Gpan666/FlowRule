@@ -59,8 +59,9 @@ FlowRule/
 │       └── src/backend/ # engine / flows / sockets / rules / synthetic
 ├── assets/              # WinDivert/WebView2 运行时二进制(不入库,CI 自动下载)
 ├── tools/
-│   ├── ci/              # CNB 流水线脚本(构建/打包/上传 Release)
+│   ├── ci/              # CI 脚本(CNB 流水线、NSIS 安装包脚本)
 │   └── scripts/         # 本地验证脚本(窗口截图、窗口置前)
+├── .github/workflows/   # GitHub Actions:自动构建 + 生成安装包 + 发 Release
 ├── .cargo/config.toml   # cargo 说明(无本机路径依赖)
 └── Cargo.toml           # workspace 根
 ```
@@ -89,6 +90,25 @@ cargo build --release -p rl-app
 把 `target/release/FlowRule.exe` 与 `assets/` 下的 `WinDivert.dll`、`WinDivert64.sys`、`WebView2Loader.dll` 放在同一目录运行。WinDivert 驱动需要管理员权限:未提权启动时界面顶部会显示「需要管理员权限」横幅,点按钮以管理员身份重新启动即可。首次提权启动时驱动会自动加载。
 
 > 驱动服务残留排查:若启动报「参数错误」,以管理员运行 `sc query windivert` 确认服务状态,必要时 `sc delete windivert` 后重启电脑再试。
+
+## 自动构建与安装包
+
+GitHub Actions(`.github/workflows/release.yml`)在 `windows-latest` 上自动完成:
+
+| 触发 | 产物 |
+|---|---|
+| 推 tag `v*` | 编译 → 跑单测 → 打包 → 生成 **NSIS 安装包** → 发布 GitHub Release |
+| 推 `main` / 提 PR | 同样构建,但只上传 Actions artifact,不发布 Release |
+| 手动触发 | 同上(`workflow_dispatch`) |
+
+每次构建产出两个文件:
+
+- `FlowRule-v<版本>-win-x64.zip` —— 免安装绿色包,解压后 exe 与三个运行时文件同目录即可运行
+- `FlowRule-v<版本>-win-x64-setup.exe` —— NSIS 安装包,装到 `C:\Program Files\FlowRule`,带开始菜单/桌面快捷方式与卸载项
+
+安装包脚本在 `tools/ci/installer.nsi`(NSIS 3,UTF-8 with BOM)。构建机镜像里没有 NSIS 时,流水线会先用 `choco install nsis` 装上。
+
+发版流程:改 `Cargo.toml` 的 `version` → `git tag vX.Y.Z` → `git push origin vX.Y.Z`(推到 `main` 同样会触发构建)。
 
 ## 限速原理
 
