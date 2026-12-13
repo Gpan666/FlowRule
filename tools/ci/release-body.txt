@@ -1,4 +1,4 @@
-FlowRule 1.0 —— 按进程限速的 Windows 网络带宽管理工具(WinDivert + Rust + Tauri)
+FlowRule —— 按进程限速的 Windows 网络带宽管理工具(WinDivert + Rust + Tauri)
 
 - 全新 Throttle 架构引擎:flow-events / engine / drainer / aggregator 四线程,单 WinDivert 网络层句柄捕获 + 重注入
 - 进程表格实时速率,点击「下载 / 上传」列头按当前速率降序;每进程独立上下行限速与完全阻断
