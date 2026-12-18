@@ -382,6 +382,45 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !$('#modalMask').hidden) saveModal();
 });
 
+// ── 版本与更新 ──
+let updateInfo = null;
+
+async function initVersion() {
+  const ver = await call('get_version');
+  if (ver) $('#verLabel').textContent = `v${ver}`;
+
+  // 每天最多检查一次,避免每次启动都请求 GitHub
+  const today = new Date().toISOString().slice(0, 10);
+  if (localStorage.getItem('rl-update-check') === today) return;
+  try { localStorage.setItem('rl-update-check', today); } catch (e) {}
+
+  const info = await call('check_update');
+  if (!info || info.error || !info.has_update || !info.download_url) return;
+  updateInfo = info;
+  $('#updateTitle').textContent = `发现新版本 v${info.latest}`;
+  $('#updateDesc').textContent = `当前 v${info.current},点击下载并安装`;
+  $('#updateBanner').hidden = false;
+}
+
+$('#updateBtn').addEventListener('click', async () => {
+  if (!updateInfo || !updateInfo.download_url) return;
+  const btn = $('#updateBtn');
+  btn.disabled = true;
+  btn.textContent = '下载中…';
+  $('#updateDesc').textContent = '正在下载安装包,完成后将弹出安装程序';
+  const err = await call('install_update', { url: updateInfo.download_url });
+  if (err) {
+    $('#updateDesc').textContent = `更新失败:${err}`;
+    btn.disabled = false;
+    btn.textContent = '重试';
+  } else {
+    $('#updateDesc').textContent = '安装程序已启动,本程序即将退出以完成更新';
+    setTimeout(() => call('win_action', { action: 'close' }), 300);
+  }
+});
+$('#updateClose').addEventListener('click', () => { $('#updateBanner').hidden = true; });
+
 // 启动
 poll();
 setInterval(poll, 220);
+initVersion();

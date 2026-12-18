@@ -101,6 +101,7 @@ html, body {
 .tb-logo svg { width: 20px; height: 20px; }
 .tb-title { font-size: 15px; font-weight: 700; letter-spacing: .2px; }
 .tb-sub { font-size: 12px; color: var(--text-3); margin-left: 4px; }
+.tb-ver { font-size: 11px; color: var(--text-3); background: var(--inner-2); border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px; }
 .tb-right { display: flex; align-items: center; gap: 4px; }
 .tb-divider { width: 1px; height: 17px; background: var(--line); margin: 0 7px; }
 .tb-btn {
@@ -175,6 +176,11 @@ h1, h2, h3 { margin: 0; }
 }
 .eb-btn:hover { transform: translateY(-1px); box-shadow: 0 6px 18px rgba(52, 130, 255, .38); }
 .eb-btn:active { transform: translateY(0); }
+.elevate-banner.update { background: color-mix(in srgb, var(--primary) 12%, var(--glass)); border-color: color-mix(in srgb, var(--primary) 32%, transparent); }
+.elevate-banner.update svg { color: var(--primary); }
+.eb-close { border: 0; background: transparent; color: var(--text-3); font-size: 20px; line-height: 1; cursor: pointer; padding: 0 4px; }
+.eb-close:hover { color: var(--text); }
+.eb-btn:disabled { opacity: .6; cursor: default; transform: none; }
 
 /* ── 顶栏 Hero ── */
 .hero {

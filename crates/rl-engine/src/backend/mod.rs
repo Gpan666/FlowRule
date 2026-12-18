@@ -265,11 +265,19 @@ fn run_flow_events(shared: Arc<Shared>) {
 struct ShaperSession {
     handle: Arc<divert::DivertHandle>,
     threads: Vec<JoinHandle<()>>,
+    /// Directions this session was opened for; a change requires reopening so
+    /// the filter stays as narrow as possible (upload ACKs must not be diverted
+    /// when only download is limited).
+    filter: String,
 }
 
 impl ShaperSession {
-    fn start(shared: &Arc<Shared>) -> anyhow::Result<Self> {
-        let handle = Arc::new(engine::open_shaper().context("failed to open WinDivert shaper handle")?);
+    fn start(shared: &Arc<Shared>, want_down: bool, want_up: bool) -> anyhow::Result<Self> {
+        let filter = engine::shaper_filter(want_down, want_up);
+        let handle = Arc::new(
+            engine::open_shaper(want_down, want_up)
+                .context("failed to open WinDivert shaper handle")?,
+        );
         let engine_thread = spawn_named("throttle-engine", {
             let shared = shared.clone();
             let handle = handle.clone();
@@ -285,6 +293,7 @@ impl ShaperSession {
         Ok(Self {
             handle,
             threads: vec![engine_thread, drainer_thread],
+            filter,
         })
     }
 
@@ -301,39 +310,69 @@ impl ShaperSession {
     }
 }
 
-/// Whether any enabled rule or fallback currently requires diverting traffic.
-/// When false the shaper handle stays closed and traffic is never diverted —
-/// this is the fix for "just opening the app slows downloads".
-fn needs_shaping(shared: &Shared) -> bool {
+/// Which directions currently need shaping. When both are false the shaper
+/// handle stays closed and traffic is never diverted — the fix for "just
+/// opening the app slows downloads". Keeping the directions separate lets the
+/// filter exclude the opposite direction (e.g. upload ACKs during a download-
+/// only limit), which is essential for full TCP throughput.
+fn shaping_directions(shared: &Shared) -> (bool, bool) {
     if !shared.master.load(Ordering::Relaxed) {
-        return false;
+        return (false, false);
     }
-    let shaping_rule = shared
-        .rules
-        .lock()
-        .unwrap()
-        .values()
-        .any(|r| !r.disabled && (r.blocked || r.down_limit.is_some() || r.up_limit.is_some()));
-    if shaping_rule {
-        return true;
+    let mut down = false;
+    let mut up = false;
+    for r in shared.rules.lock().unwrap().values() {
+        if r.disabled {
+            continue;
+        }
+        // Blocking applies to both directions.
+        if r.blocked {
+            down = true;
+            up = true;
+        }
+        down |= r.down_limit.is_some();
+        up |= r.up_limit.is_some();
     }
     let other = shared.other.lock().unwrap();
-    other.down_bps.is_some() || other.up_bps.is_some()
+    down |= other.down_bps.is_some();
+    up |= other.up_bps.is_some();
+    (down, up)
 }
 
 /// Reconcile the shaper session with the current rules. Called after every
-/// command that can change `needs_shaping`.
+/// command that can change `shaping_directions`.
 fn sync_shaper(shared: &Arc<Shared>, session: &mut Option<ShaperSession>) {
-    let want = needs_shaping(shared);
-    if want && session.is_none() {
-        match ShaperSession::start(shared) {
+    let (want_down, want_up) = shaping_directions(shared);
+    let want_filter = if want_down || want_up {
+        Some(engine::shaper_filter(want_down, want_up))
+    } else {
+        None
+    };
+
+    match (want_filter, session.as_ref().map(|s| s.filter.clone())) {
+        // No shaping needed: close whatever session is open.
+        (None, _) => {
+            if let Some(s) = session.take() {
+                s.stop(shared);
+            }
+        }
+        // Filter changed (e.g. a download-only limit became bidirectional):
+        // reopen so the narrowest possible filter stays in effect.
+        (Some(filter), Some(current)) if filter != current => {
+            if let Some(s) = session.take() {
+                s.stop(shared);
+            }
+            match ShaperSession::start(shared, want_down, want_up) {
+                Ok(s) => *session = Some(s),
+                Err(e) => tracing::error!("failed to open shaper session: {e}"),
+            }
+        }
+        // Already correct, or no session yet.
+        (Some(_), Some(_)) => {}
+        (Some(_), None) => match ShaperSession::start(shared, want_down, want_up) {
             Ok(s) => *session = Some(s),
             Err(e) => tracing::error!("failed to open shaper session: {e}"),
-        }
-    } else if !want {
-        if let Some(s) = session.take() {
-            s.stop(shared);
-        }
+        },
     }
 }
 
@@ -535,7 +574,7 @@ mod tests {
     fn no_rules_means_no_shaping_handle() {
         // The reported bug: just opening the app must not divert traffic.
         let s = shared_with(true, vec![], OtherLimits::default());
-        assert!(!needs_shaping(&s));
+        assert_eq!(shaping_directions(&s), (false, false));
     }
 
     #[test]
@@ -546,7 +585,7 @@ mod tests {
             ..Default::default()
         };
         let s = shared_with(false, vec![("a.exe", rule)], OtherLimits::default());
-        assert!(!needs_shaping(&s));
+        assert_eq!(shaping_directions(&s), (false, false));
     }
 
     #[test]
@@ -556,31 +595,29 @@ mod tests {
             down_limit: Some(1024),
             ..Default::default()
         };
-        assert!(needs_shaping(&shared_with(
-            true,
-            vec![("a.exe", limited)],
-            OtherLimits::default()
-        )));
+        assert_eq!(
+            shaping_directions(&shared_with(true, vec![("a.exe", limited)], OtherLimits::default())),
+            (true, false)
+        );
 
         let blocked = Rule {
             exe_path: "b.exe".into(),
             blocked: true,
             ..Default::default()
         };
-        assert!(needs_shaping(&shared_with(
-            true,
-            vec![("b.exe", blocked)],
-            OtherLimits::default()
-        )));
+        assert_eq!(
+            shaping_directions(&shared_with(true, vec![("b.exe", blocked)], OtherLimits::default())),
+            (true, true)
+        );
 
-        assert!(needs_shaping(&shared_with(
-            true,
-            vec![],
-            OtherLimits {
-                down_bps: Some(0),
-                up_bps: None
-            }
-        )));
+        assert_eq!(
+            shaping_directions(&shared_with(
+                true,
+                vec![],
+                OtherLimits { down_bps: Some(0), up_bps: None }
+            )),
+            (true, false)
+        );
     }
 
     #[test]
@@ -596,6 +633,6 @@ mod tests {
             ..Default::default()
         };
         let s = shared_with(true, vec![("a.exe", unlimited), ("b.exe", disabled)], OtherLimits::default());
-        assert!(!needs_shaping(&s));
+        assert_eq!(shaping_directions(&s), (false, false));
     }
 }

@@ -57,9 +57,21 @@ fn queue_limits(rate: u64) -> (usize, usize) {
 /// the process rate table read zero whenever a limit is active. No packet is
 /// counted twice: it is either seen as an original or as a re-injection.
 const SNIFF_FILTER: &str = "!loopback";
-/// Shaper handle filter. `!impostor` stops us capturing packets this same
-/// handle re-injected (which would stall them in a bucket forever).
-const SHAPER_FILTER: &str = "!loopback and !impostor";
+/// Build the shaper filter for the directions that actually need shaping.
+/// Restricting by direction is critical: while only download is limited, a
+/// wide `!loopback` filter still diverts every upload ACK through userland.
+/// At high throughput that round-trip delays ACKs and TCP collapses to a
+/// fraction of the configured limit (50 MB/s link, 25 MB/s limit → 10 MB/s).
+/// `!impostor` stops us re-capturing packets this handle re-injected.
+pub fn shaper_filter(want_down: bool, want_up: bool) -> String {
+    let dir = match (want_down, want_up) {
+        (true, true) => "",
+        (true, false) => "inbound and ",
+        (false, true) => "outbound and ",
+        (false, false) => "inbound and ", // never opened in this state
+    };
+    format!("{dir}!loopback and !impostor and (tcp or udp)")
+}
 /// Sniff runs below the shaper so it observes copies without ever blocking.
 const SNIFF_PRIORITY: i16 = -100;
 /// The diverting shaper runs at high priority.
@@ -78,9 +90,13 @@ pub fn open_sniff() -> Result<DivertHandle, io::Error> {
     Ok(handle)
 }
 
-/// Open the on-demand diverting shaper handle.
-pub fn open_shaper() -> Result<DivertHandle, io::Error> {
-    let handle = DivertHandle::network(SHAPER_FILTER, SHAPER_PRIORITY, WinDivertFlags::new())?;
+/// Open the on-demand diverting shaper handle for the given directions.
+pub fn open_shaper(want_down: bool, want_up: bool) -> Result<DivertHandle, io::Error> {
+    let handle = DivertHandle::network(
+        &shaper_filter(want_down, want_up),
+        SHAPER_PRIORITY,
+        WinDivertFlags::new(),
+    )?;
     handle.set_param(WinDivertParam::QueueLength, 8192);
     handle.set_param(WinDivertParam::QueueSize, 16 * 1024 * 1024);
     handle.set_param(WinDivertParam::QueueTime, 2000);
@@ -608,6 +624,24 @@ mod tests {
         b.set_rate(400_000);
         assert!(b.try_take(80_000));
         assert!(!b.try_take(1));
+    }
+
+    #[test]
+    fn shaper_filter_only_captures_limited_directions() {
+        // A download-only limit must not divert upload ACKs; otherwise the
+        // userland round-trip delays ACKs and TCP throughput collapses.
+        let down = shaper_filter(true, false);
+        assert!(down.contains("inbound"));
+        assert!(!down.contains("outbound"));
+
+        let up = shaper_filter(false, true);
+        assert!(up.contains("outbound"));
+        assert!(!up.contains("inbound"));
+
+        let both = shaper_filter(true, true);
+        assert!(!both.contains("inbound"));
+        assert!(!both.contains("outbound"));
+        assert!(both.contains("!impostor"));
     }
 
     #[test]

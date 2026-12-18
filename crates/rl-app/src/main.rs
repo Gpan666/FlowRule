@@ -17,6 +17,7 @@ use std::sync::Mutex;
 use tauri::{AppHandle, Manager, State};
 
 mod icons;
+mod updater;
 
 use rl_engine::backend;
 use rl_engine::single_instance;
@@ -169,6 +170,24 @@ fn get_icon(state: State<'_, App>, exe_path: String) -> Option<String> {
     icon
 }
 
+/// 当前程序版本号(前端标题栏显示)。
+#[tauri::command]
+fn get_version() -> String {
+    updater::current_version().to_string()
+}
+
+/// 检查 GitHub Release 是否有新版本。
+#[tauri::command]
+fn check_update() -> updater::UpdateInfo {
+    updater::check()
+}
+
+/// 下载并启动最新版安装包。
+#[tauri::command]
+fn install_update(url: String) -> Result<(), String> {
+    updater::download_and_install(&url)
+}
+
 #[tauri::command]
 fn relaunch_admin() {
     // 以管理员身份重新启动自身(触发 UAC),随后退出当前(未提权)实例
@@ -267,6 +286,9 @@ fn main() {
             set_master,
             set_other_limits,
             get_icon,
+            get_version,
+            check_update,
+            install_update,
             win_action,
             relaunch_admin
         ])
