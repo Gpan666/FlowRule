@@ -16,6 +16,7 @@
 //! flow event. The safe `windivert` wrapper takes `&mut self` for `shutdown`,
 //! which cannot be called on the `!Send` handle from another thread.
 
+pub mod divert;
 pub mod engine;
 pub mod flows;
 pub mod rules;
@@ -24,7 +25,7 @@ pub mod synthetic;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -49,6 +50,8 @@ pub(crate) struct OtherLimits {
 /// Atomic engine counters the aggregator reads for the diagnostics bar.
 #[derive(Default)]
 pub(crate) struct DiagAtomic {
+    /// 1 (sniff) + 1 when the on-demand shaper handle is open.
+    pub handles_open: AtomicU32,
     pub packets_recv: AtomicU64,
     pub shaped: AtomicU64,
     pub dropped: AtomicU64,
@@ -62,7 +65,7 @@ pub(crate) struct DiagAtomic {
 impl DiagAtomic {
     fn snapshot(&self) -> Diagnostics {
         Diagnostics {
-            handles_open: 1,
+            handles_open: self.handles_open.load(Ordering::Relaxed),
             packets_recv: self.packets_recv.load(Ordering::Relaxed),
             shaped: self.shaped.load(Ordering::Relaxed),
             dropped: self.dropped.load(Ordering::Relaxed),
@@ -122,11 +125,13 @@ impl Backend {
 /// Fails early with a clear message if WinDivert cannot be opened (typically:
 /// not running elevated, or `WinDivert.dll`/driver missing).
 pub fn start(cmd_rx: Receiver<Command>) -> anyhow::Result<Backend> {
-    // Open the single shared network-layer handle up front so failures (not
-    // elevated, driver missing) surface as a friendly error. Both the engine
-    // and drainer threads use this one handle (see engine::EngineHandle).
-    let engine_handle = Arc::new(engine::open().context(
-        "failed to open WinDivert. Run Throttle as Administrator and ensure \
+    // Open the always-on sniff handle up front so failures (not elevated,
+    // driver missing) surface as a friendly error. Sniff mode copies packets
+    // and never diverts them, so statistics cost no network latency. The
+    // diverting shaper handle is opened on demand by the aggregator only when
+    // a rule/fallback actually needs shaping.
+    let sniff_handle = Arc::new(engine::open_sniff().context(
+        "failed to open WinDivert. Run FlowRule as Administrator and ensure \
          WinDivert.dll and the driver are present next to the executable",
     )?);
 
@@ -141,33 +146,30 @@ pub fn start(cmd_rx: Receiver<Command>) -> anyhow::Result<Backend> {
             down_bps: persisted.other_down_bps,
             up_bps: persisted.other_up_bps,
         }),
-        diag: DiagAtomic::default(),
+        diag: DiagAtomic {
+            handles_open: AtomicU32::new(1), // the always-on sniff handle
+            ..Default::default()
+        },
     });
 
     let (snapshot_tx, snapshot_rx) = crossbeam_channel::unbounded::<Snapshot>();
 
-    let mut handles = Vec::with_capacity(3);
+    let mut handles = Vec::with_capacity(2);
 
     handles.push(spawn_named("throttle-flow-events", {
         let shared = shared.clone();
         move || run_flow_events(shared)
     })?);
 
-    handles.push(spawn_named("throttle-engine", {
+    handles.push(spawn_named("throttle-sniff", {
         let shared = shared.clone();
-        let handle = engine_handle.clone();
-        move || engine::run_engine(shared, handle)
-    })?);
-
-    handles.push(spawn_named("throttle-drainer", {
-        let shared = shared.clone();
-        let handle = engine_handle.clone();
-        move || engine::run_drainer(shared, handle)
+        let handle = sniff_handle.clone();
+        move || engine::run_sniffer(shared, handle)
     })?);
 
     let aggregator = spawn_named("throttle-aggregator", {
         let shared = shared.clone();
-        move || run_aggregator(shared, cmd_rx, snapshot_tx)
+        move || run_aggregator(shared, cmd_rx, snapshot_tx, sniff_handle)
     })?;
 
     Ok(Backend {
@@ -258,11 +260,96 @@ fn run_flow_events(shared: Arc<Shared>) {
     tracing::info!("flow-events thread exiting");
 }
 
+/// A live diverting shaper session: the handle plus its capture threads.
+/// Created only while at least one rule/fallback needs shaping.
+struct ShaperSession {
+    handle: Arc<divert::DivertHandle>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl ShaperSession {
+    fn start(shared: &Arc<Shared>) -> anyhow::Result<Self> {
+        let handle = Arc::new(engine::open_shaper().context("failed to open WinDivert shaper handle")?);
+        let engine_thread = spawn_named("throttle-engine", {
+            let shared = shared.clone();
+            let handle = handle.clone();
+            move || engine::run_engine(shared, handle)
+        })?;
+        let drainer_thread = spawn_named("throttle-drainer", {
+            let shared = shared.clone();
+            let handle = handle.clone();
+            move || engine::run_drainer(shared, handle)
+        })?;
+        shared.diag.handles_open.fetch_add(1, Ordering::Relaxed);
+        tracing::info!("shaper session opened");
+        Ok(Self {
+            handle,
+            threads: vec![engine_thread, drainer_thread],
+        })
+    }
+
+    /// Wake the capture threads, flush any held packets back into the kernel,
+    /// and close the diverting handle. Safe to call from the aggregator thread.
+    fn stop(self, shared: &Shared) {
+        engine::flush_buckets(&self.handle, shared);
+        self.handle.shutdown();
+        for thread in self.threads {
+            let _ = thread.join();
+        }
+        shared.diag.handles_open.fetch_sub(1, Ordering::Relaxed);
+        tracing::info!("shaper session closed");
+    }
+}
+
+/// Whether any enabled rule or fallback currently requires diverting traffic.
+/// When false the shaper handle stays closed and traffic is never diverted —
+/// this is the fix for "just opening the app slows downloads".
+fn needs_shaping(shared: &Shared) -> bool {
+    if !shared.master.load(Ordering::Relaxed) {
+        return false;
+    }
+    let shaping_rule = shared
+        .rules
+        .lock()
+        .unwrap()
+        .values()
+        .any(|r| !r.disabled && (r.blocked || r.down_limit.is_some() || r.up_limit.is_some()));
+    if shaping_rule {
+        return true;
+    }
+    let other = shared.other.lock().unwrap();
+    other.down_bps.is_some() || other.up_bps.is_some()
+}
+
+/// Reconcile the shaper session with the current rules. Called after every
+/// command that can change `needs_shaping`.
+fn sync_shaper(shared: &Arc<Shared>, session: &mut Option<ShaperSession>) {
+    let want = needs_shaping(shared);
+    if want && session.is_none() {
+        match ShaperSession::start(shared) {
+            Ok(s) => *session = Some(s),
+            Err(e) => tracing::error!("failed to open shaper session: {e}"),
+        }
+    } else if !want {
+        if let Some(s) = session.take() {
+            s.stop(shared);
+        }
+    }
+}
+
 /// Aggregator thread: emit a snapshot every second and apply commands.
-fn run_aggregator(shared: Arc<Shared>, cmd_rx: Receiver<Command>, snapshot_tx: Sender<Snapshot>) {
+fn run_aggregator(
+    shared: Arc<Shared>,
+    cmd_rx: Receiver<Command>,
+    snapshot_tx: Sender<Snapshot>,
+    sniff_handle: Arc<divert::DivertHandle>,
+) {
     tracing::info!("aggregator thread started");
     let ticker = crossbeam_channel::tick(Duration::from_secs(1));
     let refresh = crossbeam_channel::tick(TABLE_REFRESH);
+    let mut shaper: Option<ShaperSession> = None;
+    // Persisted rules may already need shaping at startup.
+    sync_shaper(&shared, &mut shaper);
 
     loop {
         crossbeam_channel::select! {
@@ -293,6 +380,7 @@ fn run_aggregator(shared: Arc<Shared>, cmd_rx: Receiver<Command>, snapshot_tx: S
                         )) {
                             tracing::warn!("failed to persist rules: {e}");
                         }
+                        sync_shaper(&shared, &mut shaper);
                     }
                     Ok(Command::RemoveRule(path)) => {
                         let key = path.to_lowercase();
@@ -315,6 +403,7 @@ fn run_aggregator(shared: Arc<Shared>, cmd_rx: Receiver<Command>, snapshot_tx: S
                         )) {
                             tracing::warn!("failed to persist rules: {e}");
                         }
+                        sync_shaper(&shared, &mut shaper);
                     }
                     Ok(Command::SetMaster(on)) => {
                         shared.master.store(on, Ordering::Relaxed);
@@ -330,6 +419,7 @@ fn run_aggregator(shared: Arc<Shared>, cmd_rx: Receiver<Command>, snapshot_tx: S
                         )) {
                             tracing::warn!("failed to persist rules: {e}");
                         }
+                        sync_shaper(&shared, &mut shaper);
                     }
                     Ok(Command::SetOtherLimits { down_bps, up_bps }) => {
                         {
@@ -351,11 +441,16 @@ fn run_aggregator(shared: Arc<Shared>, cmd_rx: Receiver<Command>, snapshot_tx: S
                         )) {
                             tracing::warn!("failed to persist rules: {e}");
                         }
+                        sync_shaper(&shared, &mut shaper);
                     }
                     Ok(Command::Shutdown) | Err(_) => {
                         // Explicit shutdown, or the GUI dropped the command sender.
                         tracing::info!("aggregator: shutting down");
                         shared.running.store(false, Ordering::Relaxed);
+                        if let Some(s) = shaper.take() {
+                            s.stop(&shared);
+                        }
+                        sniff_handle.shutdown();
                         let persisted = rules::persisted_from(
                             &shared.rules.lock().unwrap().clone(),
                             shared.master.load(Ordering::Relaxed),
@@ -402,10 +497,105 @@ fn run_aggregator(shared: Arc<Shared>, cmd_rx: Receiver<Command>, snapshot_tx: S
                     // GUI receiver gone: nothing left to feed.
                     tracing::info!("aggregator: snapshot receiver dropped, stopping");
                     shared.running.store(false, Ordering::Relaxed);
+                    if let Some(s) = shaper.take() {
+                        s.stop(&shared);
+                    }
+                    sniff_handle.shutdown();
                     break;
                 }
             }
         }
     }
     tracing::info!("aggregator thread exiting");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::Rule;
+
+    fn shared_with(master: bool, rules: Vec<(&str, Rule)>, other: OtherLimits) -> Shared {
+        Shared {
+            flows: Mutex::new(flows::FlowTable::new()),
+            rules: Mutex::new(
+                rules
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v))
+                    .collect(),
+            ),
+            buckets: Mutex::new(HashMap::new()),
+            running: AtomicBool::new(true),
+            master: AtomicBool::new(master),
+            other: Mutex::new(other),
+            diag: DiagAtomic::default(),
+        }
+    }
+
+    #[test]
+    fn no_rules_means_no_shaping_handle() {
+        // The reported bug: just opening the app must not divert traffic.
+        let s = shared_with(true, vec![], OtherLimits::default());
+        assert!(!needs_shaping(&s));
+    }
+
+    #[test]
+    fn master_off_disables_shaping_even_with_rules() {
+        let rule = Rule {
+            exe_path: "a.exe".into(),
+            down_limit: Some(1024),
+            ..Default::default()
+        };
+        let s = shared_with(false, vec![("a.exe", rule)], OtherLimits::default());
+        assert!(!needs_shaping(&s));
+    }
+
+    #[test]
+    fn active_limit_block_or_fallback_require_shaping() {
+        let limited = Rule {
+            exe_path: "a.exe".into(),
+            down_limit: Some(1024),
+            ..Default::default()
+        };
+        assert!(needs_shaping(&shared_with(
+            true,
+            vec![("a.exe", limited)],
+            OtherLimits::default()
+        )));
+
+        let blocked = Rule {
+            exe_path: "b.exe".into(),
+            blocked: true,
+            ..Default::default()
+        };
+        assert!(needs_shaping(&shared_with(
+            true,
+            vec![("b.exe", blocked)],
+            OtherLimits::default()
+        )));
+
+        assert!(needs_shaping(&shared_with(
+            true,
+            vec![],
+            OtherLimits {
+                down_bps: Some(0),
+                up_bps: None
+            }
+        )));
+    }
+
+    #[test]
+    fn unlimited_or_disabled_rules_do_not_require_shaping() {
+        let unlimited = Rule {
+            exe_path: "a.exe".into(),
+            ..Default::default()
+        };
+        let disabled = Rule {
+            exe_path: "b.exe".into(),
+            down_limit: Some(1024),
+            disabled: true,
+            ..Default::default()
+        };
+        let s = shared_with(true, vec![("a.exe", unlimited), ("b.exe", disabled)], OtherLimits::default());
+        assert!(!needs_shaping(&s));
+    }
 }

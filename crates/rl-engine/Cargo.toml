@@ -11,6 +11,8 @@ serde_json = "1"
 tracing = "0.1"
 windivert = "0.6.0"
 windivert-sys = "0.10.0"
+# windivert-sys 0.10 依赖 windows 0.48;直接引用它的 HANDLE 类型以便跨线程 shutdown/close
+windows048 = { package = "windows", version = "0.48", features = ["Win32_Foundation"] }
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
