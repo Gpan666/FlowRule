@@ -166,6 +166,20 @@ jobs:
           $setup = "FlowRule-v$v-win-x64-setup.exe"
           $body = Get-Content -Raw -Encoding UTF8 'tools/ci/release-body.txt'
 
+          # 把 CHANGELOG.md 中本版本那一节附到 Release 说明前面。
+          # 找不到对应版本时保持通用说明，不让发版失败。
+          $changeLog = Get-Content -Raw -Encoding UTF8 'CHANGELOG.md'
+          $match = [regex]::Match(
+            $changeLog,
+            '(?ms)^##\s+' + [regex]::Escape($env:TAG) + '\s*.*?$\r?\n(.*?)(?=^##\s|\z)'
+          )
+          if ($match.Success) {
+            $section = $match.Value.TrimEnd()
+            $body = "更新日志`r`n`r`n$section`r`n`r`n---`r`n`r`n" + $body
+          } else {
+            Write-Host "CHANGELOG.md 中没有 $env:TAG 一节，使用通用说明"
+          }
+
           # 已存在的 Release 直接复用，资产用 --clobber 覆盖
           gh release view $env:TAG *> $null
           if ($LASTEXITCODE -ne 0) {
