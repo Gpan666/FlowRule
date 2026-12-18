@@ -30,15 +30,33 @@ use super::divert::{DivertHandle, Packet};
 const RECV_BUFFER: usize = 65_535;
 /// How often the drainer wakes to refill buckets and flush queues.
 const DRAIN_INTERVAL: Duration = Duration::from_millis(5);
-/// Per-bucket queue caps (whichever is hit first). Beyond these, packets are
-/// dropped, which for TCP just applies additional back-pressure.
-const MAX_QUEUE_PKTS: usize = 256;
-const MAX_QUEUE_BYTES: usize = 1024 * 1024;
-/// Sniff handle filter: every non-loopback packet that was not re-injected by
-/// the shaper. Sniff mode copies packets instead of diverting them, so the
-/// original keeps flowing in the kernel with zero added latency. `!impostor`
-/// prevents counting a shaped packet twice (once on capture, once on re-inject).
-const SNIFF_FILTER: &str = "!loopback and !impostor";
+/// Queue sizing. The buffer must hold roughly one rate-window worth of
+/// traffic, otherwise bursty arrivals overflow it and tail-drops make TCP
+/// slash its congestion window — throughput then settles far *below* the
+/// configured limit (e.g. a 25 MB/s limit yielding only 10 MB/s).
+/// A fixed 1 MB / 256-packet cap gives just ~15 ms at 25 MB/s, which is why
+/// it has to scale with the rate.
+const QUEUE_TIME_MILLIS: u64 = 250;
+const MIN_QUEUE_BYTES: u64 = 64 * 1024;
+const MAX_QUEUE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Return `(max packets, max bytes)` for a bucket refilling at `rate` B/s.
+fn queue_limits(rate: u64) -> (usize, usize) {
+    let bytes = (rate.saturating_mul(QUEUE_TIME_MILLIS) / 1000)
+        .max(MIN_QUEUE_BYTES)
+        .min(MAX_QUEUE_BYTES) as usize;
+    // Assume ~1 KiB per packet for the count cap; the byte cap is the real
+    // limiter for full-size packets, this only guards against tiny-packet floods.
+    let pkts = (bytes / 1024).max(64);
+    (pkts, bytes)
+}
+/// Sniff handle filter: every non-loopback packet, including packets the
+/// shaper re-injected. Those carry the `impostor` flag, and while the shaper is
+/// open the sniff handle sees ONLY that re-injected copy (the original was
+/// diverted by the higher-priority shaper). Excluding impostor here would make
+/// the process rate table read zero whenever a limit is active. No packet is
+/// counted twice: it is either seen as an original or as a re-injection.
+const SNIFF_FILTER: &str = "!loopback";
 /// Shaper handle filter. `!impostor` stops us capturing packets this same
 /// handle re-injected (which would stall them in a bucket forever).
 const SHAPER_FILTER: &str = "!loopback and !impostor";
@@ -86,15 +104,33 @@ pub struct ShapedBucket {
     pub tb: TokenBucket,
     pub queue: VecDeque<Packet>,
     pub queued_bytes: usize,
+    /// Recomputed whenever the rate changes so a lowered limit still shrinks
+    /// the buffer (and a raised one can grow it).
+    max_pkts: usize,
+    max_bytes: usize,
 }
 
 impl ShapedBucket {
     pub fn new(rate: u64) -> Self {
+        let (max_pkts, max_bytes) = queue_limits(rate);
         Self {
             tb: TokenBucket::new(rate),
             queue: VecDeque::new(),
             queued_bytes: 0,
+            max_pkts,
+            max_bytes,
         }
+    }
+
+    pub fn set_rate(&mut self, rate: u64) {
+        self.tb.set_rate(rate);
+        let (max_pkts, max_bytes) = queue_limits(rate);
+        self.max_pkts = max_pkts;
+        self.max_bytes = max_bytes;
+    }
+
+    fn queue_has_room(&self, len: usize) -> bool {
+        self.queue.len() < self.max_pkts && self.queued_bytes + len <= self.max_bytes
     }
 }
 
@@ -383,15 +419,13 @@ fn shape(
     let bucket = buckets
         .entry((key.to_string(), dir))
         .or_insert_with(|| ShapedBucket::new(rate));
-    bucket.tb.set_rate(rate);
+    bucket.set_rate(rate);
     bucket.tb.refill(Instant::now());
 
     if bucket.tb.try_take(len as u64) {
         drop(buckets);
         send_packet(divert, shared, &packet, stats);
-    } else if bucket.queue.len() < MAX_QUEUE_PKTS
-        && bucket.queued_bytes + len <= MAX_QUEUE_BYTES
-    {
+    } else if bucket.queue_has_room(len) {
         bucket.queued_bytes += len;
         bucket.queue.push_back(packet);
         stats.queued += 1;
@@ -574,6 +608,27 @@ mod tests {
         b.set_rate(400_000);
         assert!(b.try_take(80_000));
         assert!(!b.try_take(1));
+    }
+
+    #[test]
+    fn queue_buffer_scales_with_rate() {
+        // At 25 MB/s a 250 ms buffer is ~6.25 MB — well above the old fixed
+        // 1 MB that caused TCP to back off to a fraction of the limit.
+        let (pkts25, bytes25) = queue_limits(25 * 1024 * 1024);
+        assert_eq!(bytes25, 25 * 1024 * 1024 / 4);
+        assert!(pkts25 * 1024 >= bytes25);
+
+        // Slow limits still get a usable minimum; huge ones are capped.
+        assert_eq!(queue_limits(0).1, MIN_QUEUE_BYTES as usize);
+        assert_eq!(queue_limits(u64::MAX).1, MAX_QUEUE_BYTES as usize);
+    }
+
+    #[test]
+    fn bucket_queue_limits_follow_rate_changes() {
+        let mut b = ShapedBucket::new(1024 * 1024);
+        let small = (b.max_pkts, b.max_bytes);
+        b.set_rate(50 * 1024 * 1024);
+        assert!(b.max_bytes > small.1);
     }
 
     #[test]
